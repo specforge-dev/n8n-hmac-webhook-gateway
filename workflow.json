@@ -1,0 +1,760 @@
+{
+  "name": "Multi-Provider HMAC Webhook Verifier, LRU Dedupe, Router & DLQ Gateway",
+  "nodes": [
+    {
+      "id": "sf-w1-note-intake",
+      "name": "1. Intake & Raw-Body Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [40, 80],
+      "parameters": {
+        "content": "## 1. Intake & Raw-Body Setup\nSet env vars in n8n (zero hardcoded secrets):\n- `WEBHOOK_SECRET` (required): Polar `whsec_...` (base64-decoded), Stripe, GitHub, or Lemon Squeezy signing secret.\n- `WEBHOOK_TOLERANCE_SECONDS` (optional): replay window in seconds (default `300`).\n- Self-hosted n8n 2.x flags: `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` and `NODE_FUNCTION_ALLOW_BUILTIN=crypto`.\n\nKeep **Raw Body** enabled (`options.rawBody: true`). Reads exact UTF-8 bytes from `binary.data` (or `getBinaryDataBuffer`) with `crypto.timingSafeEqual` for **Polar**, **Stripe**, **GitHub**, and **Lemon Squeezy**, then classifies `billing`, `fulfillment`, or `other`.",
+        "height": 600,
+        "width": 640,
+        "color": 5
+      }
+    },
+    {
+      "id": "sf-w1-note-gate",
+      "name": "2. Signature Gate & Fast Ack",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [720, 80],
+      "parameters": {
+        "content": "## 2. Signature Gate & Fast Ack\nPayment providers retry aggressively if responses exceed 3 to 5 seconds.\n- **Valid (`true`):** immediately returns HTTP **`200 OK`** before downstream processing.\n- **Invalid / Expired (`false`):** immediately returns HTTP **`401 Unauthorized`**, then forwards straight to **Format Security & DLQ Alert** for full audit logging and incident escalation.\n\nGenerate signed test headers in-browser: https://specforge.dev/tools/hmac-verifier",
+        "height": 600,
+        "width": 640,
+        "color": 6
+      }
+    },
+    {
+      "id": "sf-w1-note-dedupe",
+      "name": "3. Idempotency & 500-Event LRU",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1400, 80],
+      "parameters": {
+        "content": "## 3. Idempotency & 500-Event LRU\nZero-database duplicate protection using `$getWorkflowStaticData('global')`.\n- Key format: `${provider}:${eventId || payloadHash}`\n- Tracks the last **500 unique deliveries** in LRU order (evicting oldest entries cleanly).\n- Retried duplicates branch to **Drop Duplicate Delivery** (`NoOp`) so billing and fulfillment never double-run.\n\nTest replay protection & edge cases: https://replay.specforge.dev",
+        "height": 600,
+        "width": 880,
+        "color": 4
+      }
+    },
+    {
+      "id": "sf-w1-note-routing",
+      "name": "4. Category Routing & Fulfillment",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [2320, 80],
+      "parameters": {
+        "content": "## 4. Category Routing & Fulfillment\n**Switch** routes verified unique events across 3 outputs:\n- `billing`: appends to Google Sheets tab **`BillingLedger`** (`YOUR_SHEET_ID`).\n- `fulfillment`: POSTs to `FULFILLMENT_TARGET_URL` (`https://your-fulfillment-api.example.com/webhooks`) with **3x retry** (5s backoff) and `onError: continueErrorOutput`.\n- `other` (fallback): logged safely to **`BillingLedger`** for review.\n\nFailed fulfillment deliveries drop directly into the **Security 401 & DLQ Escalation** lane.",
+        "height": 600,
+        "width": 720,
+        "color": 3
+      }
+    },
+    {
+      "id": "sf-w1-note-dlq",
+      "name": "5. Security 401 & DLQ Escalation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1380, 740],
+      "parameters": {
+        "content": "## 5. Security 401 & DLQ Escalation\nConnect native credentials once after import (replace placeholders only):\n- **Google Sheets (`SecurityDLQ`):** `GOOGLE_SHEET_ID` (`YOUR_SHEET_ID`)\n- **Slack:** `SLACK_ALERT_CHANNEL` (`#webhook-alerts`)\n- **Discord:** `YOUR_DISCORD_GUILD_ID` / `YOUR_DISCORD_CHANNEL_ID`\n- **GitHub Issues:** `YOUR_OWNER` / `YOUR_REPO` (labels: `webhook-dlq`, `security`)\n\n**Free Testing Tools:** https://specforge.dev/tools/hmac-verifier | https://replay.specforge.dev",
+        "height": 780,
+        "width": 880,
+        "color": 2
+      }
+    },
+    {
+      "id": "sf-w1-webhook",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [100, 380],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "verified-webhook",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "sf-w1-verify",
+      "name": "Verify HMAC Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [400, 380],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst rawHeaders = item.json.headers || {};\nconst headers = {};\nfor (const [k, v] of Object.entries(rawHeaders)) {\n  headers[k.toLowerCase()] = Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '');\n}\n\nconst payload = item.json.body ?? null;\nconst env = (typeof $env === 'object' && $env !== null) ? $env : {};\nconst secret = String(env.WEBHOOK_SECRET || '').trim();\n\n// In n8n 2.x Webhook v2 with options.rawBody: true, exact bytes live in item.binary.data\n// (base64 inline or filesystem-v2 via helpers.getBinaryDataBuffer), not item.json.rawBody.\nlet rawBody = null;\nif (item.binary?.data) {\n  if (this?.helpers && typeof this.helpers.getBinaryDataBuffer === 'function') {\n    try {\n      const buf = await this.helpers.getBinaryDataBuffer(0, 'data');\n      if (buf && buf.length >= 0) {\n        rawBody = buf.toString('utf8');\n      }\n    } catch (_) {\n      // Fall through to inline base64 or json.rawBody fallback\n    }\n  }\n  if (rawBody === null && typeof item.binary.data.data === 'string' && item.binary.data.data !== 'filesystem-v2') {\n    rawBody = Buffer.from(item.binary.data.data, 'base64').toString('utf8');\n  }\n}\nif (rawBody === null) {\n  const rawBodyValue = item.json.rawBody;\n  rawBody = typeof rawBodyValue === 'string'\n    ? rawBodyValue\n    : Buffer.isBuffer(rawBodyValue)\n      ? rawBodyValue.toString('utf8')\n      : null;\n}\n\nconst payloadHash = rawBody !== null\n  ? crypto.createHash('sha256').update(rawBody, 'utf8').digest('hex')\n  : '';\n\nconst eventType = String(\n  payload?.type ||\n  payload?.meta?.event_name ||\n  headers['x-github-event'] ||\n  payload?.action ||\n  'unknown'\n).trim();\n\nfunction classifyCategory(typeName) {\n  const t = String(typeName || '').toLowerCase();\n  if (\n    t.includes('order') ||\n    t.includes('charge') ||\n    t.includes('payment') ||\n    t.includes('invoice') ||\n    t.includes('checkout') ||\n    t.includes('refund') ||\n    t.includes('subscription') ||\n    t.includes('billing') ||\n    t.includes('plan')\n  ) {\n    return 'billing';\n  }\n  if (\n    t.includes('fulfillment') ||\n    t.includes('shipment') ||\n    t.includes('shipping') ||\n    t.includes('delivery') ||\n    t.includes('license') ||\n    t.includes('benefit') ||\n    t.includes('release') ||\n    t.includes('push') ||\n    t.includes('deployment') ||\n    t.includes('workflow_run') ||\n    t.includes('provision') ||\n    t.includes('dispatch')\n  ) {\n    return 'fulfillment';\n  }\n  return 'other';\n}\n\nconst category = classifyCategory(eventType);\nconst timestamp = new Date().toISOString();\n\nfunction failResult(provider, eventId, reason) {\n  return [{ json: { valid: false, provider, eventId, eventType, category, payloadHash, reason, timestamp, payload } }];\n}\n\nfunction okResult(provider, eventId, reason) {\n  return [{ json: { valid: true, provider, eventId, eventType, category, payloadHash, reason, timestamp, payload } }];\n}\n\nif (!secret) {\n  return failResult('unknown', '', 'WEBHOOK_SECRET env var is not configured (on self-hosted n8n 2.x also set N8N_BLOCK_ENV_ACCESS_IN_NODE=false)');\n}\n\nif (rawBody === null) {\n  return failResult('unknown', '', 'Raw body missing - enable Raw Body option on Webhook Trigger');\n}\n\nconst tolRaw = Number(env.WEBHOOK_TOLERANCE_SECONDS);\nconst toleranceSeconds = Number.isFinite(tolRaw) && tolRaw >= 0 ? tolRaw : 300;\nconst nowSec = Math.floor(Date.now() / 1000);\n\nfunction safeEqual(a, b) {\n  const ab = Buffer.from(String(a), 'utf8');\n  const bb = Buffer.from(String(b), 'utf8');\n  if (ab.length !== bb.length) return false;\n  return crypto.timingSafeEqual(ab, bb);\n}\n\nconst polarSig = headers['webhook-signature'];\nconst stripeSig = headers['stripe-signature'];\nconst githubSig = headers['x-hub-signature-256'];\nconst lsSig = headers['x-signature'];\n\nif (polarSig) {\n  const webhookId = (headers['webhook-id'] || '').trim();\n  const webhookTs = (headers['webhook-timestamp'] || '').trim();\n  if (!webhookId || !webhookTs) {\n    return failResult('polar', webhookId, 'Missing webhook-id or webhook-timestamp header');\n  }\n  const tsNum = Number(webhookTs);\n  if (!Number.isFinite(tsNum)) {\n    return failResult('polar', webhookId, 'Invalid webhook-timestamp header');\n  }\n  if (toleranceSeconds > 0 && Math.abs(nowSec - tsNum) > toleranceSeconds) {\n    return failResult('polar', webhookId, `Timestamp outside ${toleranceSeconds}s replay window`);\n  }\n  const keyBytes = secret.startsWith('whsec_')\n    ? Buffer.from(secret.slice(6), 'base64')\n    : Buffer.from(secret, 'utf8');\n  const expected = crypto.createHmac('sha256', keyBytes).update(`${webhookId}.${tsNum}.${rawBody}`).digest('base64');\n  const valid = polarSig.trim().split(/\\s+/).some((part) => {\n    const idx = part.indexOf(',');\n    if (idx === -1) return false;\n    return part.slice(0, idx) === 'v1' && safeEqual(part.slice(idx + 1), expected);\n  });\n  return valid\n    ? okResult('polar', webhookId, 'Standard Webhooks HMAC verified')\n    : failResult('polar', webhookId, 'Standard Webhooks signature mismatch');\n}\n\nif (stripeSig) {\n  const eventId = String(payload?.id || '').trim();\n  const parts = stripeSig.split(',').map((p) => p.trim());\n  const tVal = parts.find((p) => p.startsWith('t='))?.slice(2) || '';\n  const v1Vals = parts.filter((p) => p.startsWith('v1=')).map((p) => p.slice(3).toLowerCase());\n  const tsNum = Number(tVal);\n  if (!tVal || v1Vals.length === 0 || !Number.isFinite(tsNum)) {\n    return failResult('stripe', eventId, 'Invalid stripe-signature header format');\n  }\n  if (toleranceSeconds > 0 && Math.abs(nowSec - tsNum) > toleranceSeconds) {\n    return failResult('stripe', eventId, `Stripe timestamp outside ${toleranceSeconds}s replay window`);\n  }\n  const expectedHex = crypto.createHmac('sha256', Buffer.from(secret, 'utf8')).update(`${tVal}.${rawBody}`).digest('hex').toLowerCase();\n  const valid = v1Vals.some((sig) => safeEqual(sig, expectedHex));\n  return valid\n    ? okResult('stripe', eventId, 'Stripe v1 signature verified')\n    : failResult('stripe', eventId, 'Stripe v1 signature mismatch');\n}\n\nif (githubSig) {\n  const eventId = (headers['x-github-delivery'] || '').trim();\n  const expected = 'sha256=' + crypto.createHmac('sha256', Buffer.from(secret, 'utf8')).update(rawBody).digest('hex').toLowerCase();\n  const valid = safeEqual(githubSig.trim().toLowerCase(), expected);\n  return valid\n    ? okResult('github', eventId, 'GitHub sha256 signature verified')\n    : failResult('github', eventId, 'GitHub sha256 signature mismatch');\n}\n\nif (lsSig) {\n  const eventId = String(payload?.meta?.webhook_id || payload?.data?.id || '').trim();\n  const expectedHex = crypto.createHmac('sha256', Buffer.from(secret, 'utf8')).update(rawBody).digest('hex').toLowerCase();\n  const valid = safeEqual(lsSig.trim().toLowerCase(), expectedHex);\n  return valid\n    ? okResult('lemonsqueezy', eventId, 'Lemon Squeezy X-Signature verified')\n    : failResult('lemonsqueezy', eventId, 'Lemon Squeezy signature mismatch');\n}\n\nreturn failResult('unknown', '', 'No recognized webhook signature header found');"
+      }
+    },
+    {
+      "id": "sf-w1-if-valid",
+      "name": "Is Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [780, 380],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-sig-valid",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "sf-w1-ok",
+      "name": "Respond 200 OK (Fast Ack)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1080, 320],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ ({ ok: true, provider: $json.provider, eventId: $json.eventId, category: $json.category }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "sf-w1-fail",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1080, 500],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ ({ ok: false, provider: $json.provider, error: $json.reason }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "sf-w1-dedupe",
+      "name": "Check Idempotency Dedupe",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1460, 320],
+      "parameters": {
+        "jsCode": "const MAX_SEEN = 500;\nconst item = $input.first().json;\nconst store = $getWorkflowStaticData('global');\nif (!Array.isArray(store.seenEvents)) {\n  store.seenEvents = [];\n}\n\nconst dedupeKey = `${item.provider || 'unknown'}:${item.eventId || item.payloadHash || ''}`;\nconst existingIndex = store.seenEvents.indexOf(dedupeKey);\nconst isDuplicate = existingIndex !== -1;\n\nif (isDuplicate) {\n  // Refresh position for LRU ordering\n  store.seenEvents.splice(existingIndex, 1);\n}\nstore.seenEvents.push(dedupeKey);\nif (store.seenEvents.length > MAX_SEEN) {\n  store.seenEvents = store.seenEvents.slice(store.seenEvents.length - MAX_SEEN);\n}\n\nreturn [{\n  json: {\n    ...item,\n    dedupeKey,\n    isDuplicate,\n    cacheSize: store.seenEvents.length\n  }\n}];"
+      }
+    },
+    {
+      "id": "sf-w1-if-new",
+      "name": "Is New Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1740, 320],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-is-new",
+              "leftValue": "={{ $json.isDuplicate }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "sf-w1-drop",
+      "name": "Drop Duplicate Delivery",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [2020, 480],
+      "parameters": {}
+    },
+    {
+      "id": "sf-w1-switch",
+      "name": "Route by Event Category",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [2380, 380],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "outputKey": "billing",
+              "renameOutput": true,
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-billing",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "billing",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "outputKey": "fulfillment",
+              "renameOutput": true,
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-fulfillment",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "fulfillment",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "other"
+        }
+      }
+    },
+    {
+      "id": "sf-w1-sheets-billing",
+      "name": "Log Billing Event (Google Sheets)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2740, 310],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEET_ID || 'YOUR_SHEET_ID' }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "BillingLedger",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "timestamp": "={{ $json.timestamp }}",
+            "provider": "={{ $json.provider }}",
+            "eventId": "={{ $json.eventId }}",
+            "eventType": "={{ $json.eventType }}",
+            "category": "={{ $json.category }}",
+            "dedupeKey": "={{ $json.dedupeKey }}",
+            "payloadHash": "={{ $json.payloadHash }}",
+            "verificationReason": "={{ $json.reason }}",
+            "cacheSize": "={{ $json.cacheSize }}",
+            "payloadJson": "={{ JSON.stringify($json.payload || {}).slice(0, 4000) }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "sf-w1-forward",
+      "name": "Forward to Fulfillment API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2740, 500],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.FULFILLMENT_TARGET_URL || 'https://your-fulfillment-api.example.com/webhooks' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Provider",
+              "value": "={{ $json.provider }}"
+            },
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{ $json.dedupeKey }}"
+            },
+            {
+              "name": "X-Webhook-Category",
+              "value": "={{ $json.category }}"
+            },
+            {
+              "name": "X-Payload-SHA256",
+              "value": "={{ $json.payloadHash }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ provider: $json.provider, eventId: $json.eventId, eventType: $json.eventType, category: $json.category, payloadHash: $json.payloadHash, timestamp: $json.timestamp, payload: $json.payload }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "sf-w1-format-dlq",
+      "name": "Format Security & DLQ Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1500, 1190],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "dlq-alert-kind",
+              "name": "alertKind",
+              "type": "string",
+              "value": "={{ $json.error ? 'DLQ_FULFILLMENT_FAILED' : ($json.valid === false ? 'SECURITY_401' : 'DLQ_FULFILLMENT_FAILED') }}"
+            },
+            {
+              "id": "dlq-severity",
+              "name": "severity",
+              "type": "string",
+              "value": "={{ $json.valid === false ? 'high' : 'critical' }}"
+            },
+            {
+              "id": "dlq-provider",
+              "name": "provider",
+              "type": "string",
+              "value": "={{ $json.provider || $('Verify HMAC Signature').first().json.provider || 'unknown' }}"
+            },
+            {
+              "id": "dlq-event-id",
+              "name": "eventId",
+              "type": "string",
+              "value": "={{ $json.eventId || $('Verify HMAC Signature').first().json.eventId || $json.payloadHash || $('Verify HMAC Signature').first().json.payloadHash || 'none' }}"
+            },
+            {
+              "id": "dlq-event-type",
+              "name": "eventType",
+              "type": "string",
+              "value": "={{ $json.eventType || $('Verify HMAC Signature').first().json.eventType || 'unknown' }}"
+            },
+            {
+              "id": "dlq-category",
+              "name": "category",
+              "type": "string",
+              "value": "={{ $json.category || $('Verify HMAC Signature').first().json.category || 'fulfillment' }}"
+            },
+            {
+              "id": "dlq-payload-hash",
+              "name": "payloadHash",
+              "type": "string",
+              "value": "={{ $json.payloadHash || $('Verify HMAC Signature').first().json.payloadHash || '' }}"
+            },
+            {
+              "id": "dlq-http-status",
+              "name": "httpStatus",
+              "type": "string",
+              "value": "={{ String($json.valid === false ? 401 : ($json.error?.httpCode || $json.error?.status || $json.statusCode || 'ERR')) }}"
+            },
+            {
+              "id": "dlq-reason",
+              "name": "reason",
+              "type": "string",
+              "value": "={{ $json.error?.message || $json.reason || 'Downstream fulfillment failed after 3 retries' }}"
+            },
+            {
+              "id": "dlq-timestamp",
+              "name": "timestamp",
+              "type": "string",
+              "value": "={{ $json.timestamp || $now.toISO() }}"
+            },
+            {
+              "id": "dlq-sheet-id",
+              "name": "sheetId",
+              "type": "string",
+              "value": "={{ $env.GOOGLE_SHEET_ID || 'YOUR_SHEET_ID' }}"
+            },
+            {
+              "id": "dlq-slack-channel",
+              "name": "slackChannel",
+              "type": "string",
+              "value": "={{ $env.SLACK_ALERT_CHANNEL || '#webhook-alerts' }}"
+            },
+            {
+              "id": "dlq-discord-guild",
+              "name": "discordGuildId",
+              "type": "string",
+              "value": "={{ $env.DISCORD_GUILD_ID || 'YOUR_DISCORD_GUILD_ID' }}"
+            },
+            {
+              "id": "dlq-discord-channel",
+              "name": "discordChannelId",
+              "type": "string",
+              "value": "={{ $env.DISCORD_CHANNEL_ID || 'YOUR_DISCORD_CHANNEL_ID' }}"
+            },
+            {
+              "id": "dlq-github-owner",
+              "name": "githubOwner",
+              "type": "string",
+              "value": "={{ $env.GITHUB_OWNER || 'YOUR_OWNER' }}"
+            },
+            {
+              "id": "dlq-github-repo",
+              "name": "githubRepo",
+              "type": "string",
+              "value": "={{ $env.GITHUB_REPO || 'YOUR_REPO' }}"
+            },
+            {
+              "id": "dlq-slack-text",
+              "name": "slackText",
+              "type": "string",
+              "value": "={{ ':rotating_light: *[' + ($json.valid === false ? 'SECURITY 401' : 'DLQ FAILED') + ']* provider=`' + ($json.provider || $('Verify HMAC Signature').first().json.provider || 'unknown') + '` event=`' + ($json.eventId || $('Verify HMAC Signature').first().json.eventId || 'none') + '` category=`' + ($json.category || $('Verify HMAC Signature').first().json.category || 'fulfillment') + '` status=`' + String($json.valid === false ? 401 : ($json.error?.httpCode || $json.error?.status || $json.statusCode || 'ERR')) + '`\\nReason: ' + ($json.error?.message || $json.reason || 'Downstream fulfillment failed after 3 retries') + '\\nDebug & replay: https://replay.specforge.dev | HMAC tester: https://specforge.dev/tools/hmac-verifier' }}"
+            },
+            {
+              "id": "dlq-discord-content",
+              "name": "discordContent",
+              "type": "string",
+              "value": "={{ ('**[' + ($json.valid === false ? 'SECURITY 401' : 'DLQ FAILED') + ']** provider=`' + ($json.provider || $('Verify HMAC Signature').first().json.provider || 'unknown') + '` event=`' + ($json.eventId || $('Verify HMAC Signature').first().json.eventId || 'none') + '` status=`' + String($json.valid === false ? 401 : ($json.error?.httpCode || $json.error?.status || $json.statusCode || 'ERR')) + '`\\nReason: ' + ($json.error?.message || $json.reason || 'Downstream fulfillment failed after 3 retries') + '\\nReplay: https://replay.specforge.dev').slice(0, 1950) }}"
+            },
+            {
+              "id": "dlq-issue-title",
+              "name": "issueTitle",
+              "type": "string",
+              "value": "={{ '[' + ($json.valid === false ? 'Webhook Security 401' : 'Webhook DLQ') + '] ' + ($json.provider || $('Verify HMAC Signature').first().json.provider || 'unknown') + ' - ' + ($json.eventId || $('Verify HMAC Signature').first().json.eventId || 'unidentified') }}"
+            },
+            {
+              "id": "dlq-issue-body",
+              "name": "issueBody",
+              "type": "string",
+              "value": "={{ '### Automated Webhook Incident Report\\n\\n- **Alert Kind:** `' + ($json.error ? 'DLQ_FULFILLMENT_FAILED' : ($json.valid === false ? 'SECURITY_401' : 'DLQ_FULFILLMENT_FAILED')) + '`\\n- **Provider:** `' + ($json.provider || $('Verify HMAC Signature').first().json.provider || 'unknown') + '`\\n- **Event ID:** `' + ($json.eventId || $('Verify HMAC Signature').first().json.eventId || 'none') + '`\\n- **Event Type:** `' + ($json.eventType || $('Verify HMAC Signature').first().json.eventType || 'unknown') + '`\\n- **Category:** `' + ($json.category || $('Verify HMAC Signature').first().json.category || 'fulfillment') + '`\\n- **HTTP Status:** `' + String($json.valid === false ? 401 : ($json.error?.httpCode || $json.error?.status || $json.statusCode || 'ERR')) + '`\\n- **Payload SHA-256:** `' + ($json.payloadHash || $('Verify HMAC Signature').first().json.payloadHash || '') + '`\\n- **Reason:** ' + ($json.error?.message || $json.reason || 'Downstream fulfillment failed after 3 retries') + '\\n- **Timestamp:** `' + ($json.timestamp || $now.toISO()) + '`\\n\\nTest signed headers: https://specforge.dev/tools/hmac-verifier\\nInspect & replay: https://replay.specforge.dev' }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "sf-w1-sheets-dlq",
+      "name": "Log Security & DLQ Audit (Google Sheets)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1920, 960],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $json.sheetId || 'YOUR_SHEET_ID' }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "SecurityDLQ",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "timestamp": "={{ $json.timestamp }}",
+            "alertKind": "={{ $json.alertKind }}",
+            "severity": "={{ $json.severity }}",
+            "provider": "={{ $json.provider }}",
+            "eventId": "={{ $json.eventId }}",
+            "eventType": "={{ $json.eventType }}",
+            "category": "={{ $json.category }}",
+            "httpStatus": "={{ $json.httpStatus }}",
+            "payloadHash": "={{ $json.payloadHash }}",
+            "reason": "={{ $json.reason }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "sf-w1-slack",
+      "name": "Notify Ops on Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1920, 1100],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "={{ $json.slackChannel || '#webhook-alerts' }}",
+          "mode": "name"
+        },
+        "text": "={{ $json.slackText }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "sf-w1-discord",
+      "name": "Broadcast Alert to Discord",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [1920, 1240],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "guildId": {
+          "__rl": true,
+          "value": "={{ $json.discordGuildId || 'YOUR_DISCORD_GUILD_ID' }}",
+          "mode": "id"
+        },
+        "channelId": {
+          "__rl": true,
+          "value": "={{ $json.discordChannelId || 'YOUR_DISCORD_CHANNEL_ID' }}",
+          "mode": "id"
+        },
+        "content": "={{ $json.discordContent }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "sf-w1-github-issue",
+      "name": "Open GitHub Incident Issue",
+      "type": "n8n-nodes-base.github",
+      "typeVersion": 1.1,
+      "position": [1920, 1380],
+      "parameters": {
+        "resource": "issue",
+        "operation": "create",
+        "owner": {
+          "__rl": true,
+          "value": "={{ $json.githubOwner || 'YOUR_OWNER' }}",
+          "mode": "name"
+        },
+        "repository": {
+          "__rl": true,
+          "value": "={{ $json.githubRepo || 'YOUR_REPO' }}",
+          "mode": "name"
+        },
+        "title": "={{ $json.issueTitle }}",
+        "body": "={{ $json.issueBody }}",
+        "labels": [
+          {
+            "label": "webhook-dlq"
+          },
+          {
+            "label": "security"
+          }
+        ]
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC Signature": {
+      "main": [
+        [
+          {
+            "node": "Is Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK (Fast Ack)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 200 OK (Fast Ack)": {
+      "main": [
+        [
+          {
+            "node": "Check Idempotency Dedupe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 401 Unauthorized": {
+      "main": [
+        [
+          {
+            "node": "Format Security & DLQ Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Idempotency Dedupe": {
+      "main": [
+        [
+          {
+            "node": "Is New Event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is New Event?": {
+      "main": [
+        [
+          {
+            "node": "Route by Event Category",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Drop Duplicate Delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Event Category": {
+      "main": [
+        [
+          {
+            "node": "Log Billing Event (Google Sheets)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Forward to Fulfillment API",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Billing Event (Google Sheets)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forward to Fulfillment API": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Format Security & DLQ Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Security & DLQ Alert": {
+      "main": [
+        [
+          {
+            "node": "Log Security & DLQ Audit (Google Sheets)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Ops on Slack",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Broadcast Alert to Discord",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Open GitHub Incident Issue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
