@@ -1,0 +1,20 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "SpecForge n8n 2.x HMAC Webhook Gateway",
+  "description": "16-node native n8n 2.x webhook security & fulfillment gateway supporting Polar Standard Webhooks, Stripe, GitHub, and Lemon Squeezy HMAC verification, 500-event LRU dedupe, and DLQ routing.",
+  "excludeFolders": [
+    "node_modules",
+    "dist",
+    ".git"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "rules": [
+    "Always enable Raw Body on the n8n Webhook trigger node before computing HMAC signatures so whitespace/key order drift never breaks verification.",
+    "Workflow static data dedupe is safe only for a single worker with light traffic; in Queue Mode or bursty retries use a Postgres UNIQUE(event_id) key with an expires_at lease TTL or Cloudflare D1.",
+    "Enforce a 300-second timestamp replay window on webhook-timestamp (Polar) and t= (Stripe) headers.",
+    "Use crypto.timingSafeEqual when comparing HMAC digests and never hardcode webhook secrets in exported workflow JSON."
+  ]
+}
