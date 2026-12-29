@@ -360,3 +360,49 @@ test('scripts/send-signed-webhook.mjs --dry-run generates valid signed curl comm
     assert.ok(stdout.includes(expectedHeader), `${provider} dry-run missing header ${expectedHeader}`);
   }
 });
+
+test('postgres-dedupe drop-in is valid, atomic, credential-free, and README covers Postgres + Meta/Instagram gotcha', async () => {
+  const pgDir = path.resolve(__dirname, '../postgres-dedupe');
+  const sql = await readFile(path.join(pgDir, 'schema.sql'), 'utf8');
+  const pgNodesRaw = await readFile(path.join(pgDir, 'n8n-postgres-dedupe-nodes.json'), 'utf8');
+  const pgReadme = await readFile(path.join(pgDir, 'README.md'), 'utf8');
+  const rootReadme = await readFile(readmePath, 'utf8');
+
+  for (const [label, content] of [
+    ['schema.sql', sql],
+    ['n8n-postgres-dedupe-nodes.json', pgNodesRaw],
+    ['postgres-dedupe/README.md', pgReadme]
+  ]) {
+    for (const pat of SECRET_PATTERNS) {
+      assert.equal(pat.test(content), false, `Secret pattern ${pat} found in ${label}`);
+    }
+    for (const pat of PAID_LINK_PATTERNS) {
+      assert.equal(pat.test(content), false, `Paid/pricing pattern ${pat} found in ${label}`);
+    }
+    assert.equal(/[—–]/.test(content), false, `Unexpected em-dash or en-dash in ${label}`);
+  }
+
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS webhook_dedupe/i);
+  assert.match(sql, /INSERT INTO webhook_dedupe/i);
+  assert.match(sql, /ON CONFLICT\s*\(dedupe_key\)/i);
+  assert.match(sql, /RETURNING dedupe_key/i);
+
+  const pgWf = JSON.parse(pgNodesRaw);
+  assert.equal(pgWf.active, false);
+  assert.equal(pgWf.meta?.templateCredsSetupCompleted, false);
+  assert.equal(pgWf.nodes.length, 2);
+  for (const n of pgWf.nodes) {
+    assert.equal('credentials' in n, false, `Node ${n.name} must not bundle credentials`);
+  }
+  const claimNode = pgWf.nodes.find((n) => n.name === 'Claim Event ID (Postgres)');
+  assert.ok(claimNode, 'Missing Claim Event ID (Postgres) node');
+  assert.equal(claimNode.alwaysOutputData, true);
+  assert.match(claimNode.parameters?.query || '', /INSERT INTO webhook_dedupe/i);
+  assert.match(claimNode.parameters?.query || '', /ON CONFLICT\s*\(dedupe_key\)/i);
+  assert.match(claimNode.parameters?.query || '', /RETURNING dedupe_key/i);
+  assert.ok(claimNode.parameters?.options?.queryReplacement, 'Query must use parameterized queryReplacement');
+
+  assert.ok(rootReadme.includes('postgres-dedupe/'), 'Root README must link postgres-dedupe/');
+  assert.match(rootReadme, /Instagram/i, 'Root README must document Instagram/Meta secret gotcha');
+  assert.match(rootReadme, /x-hub-signature-256/i, 'Root README must reference x-hub-signature-256');
+});

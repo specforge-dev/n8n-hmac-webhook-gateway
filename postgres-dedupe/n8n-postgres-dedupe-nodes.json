@@ -1,0 +1,71 @@
+{
+  "name": "Postgres Atomic Webhook Dedupe Drop-In (Queue Mode / Bursts)",
+  "nodes": [
+    {
+      "id": "sf-pg-claim",
+      "name": "Claim Event ID (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1460, 320],
+      "alwaysOutputData": true,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO webhook_dedupe (dedupe_key, provider, event_id, payload_hash, status, created_at, expires_at)\nVALUES ($1, $2, $3, $4, 'processing', NOW(), NOW() + ($5 || ' seconds')::interval)\nON CONFLICT (dedupe_key) DO UPDATE\n  SET status = 'processing',\n      created_at = NOW(),\n      expires_at = EXCLUDED.expires_at\n  WHERE webhook_dedupe.expires_at < NOW()\nRETURNING dedupe_key;",
+        "options": {
+          "queryReplacement": "={{ [($json.provider || 'unknown') + ':' + ($json.eventId || $json.payloadHash || ''), $json.provider || 'unknown', $json.eventId || '', $json.payloadHash || '', 86400] }}"
+        }
+      }
+    },
+    {
+      "id": "sf-pg-if-new",
+      "name": "Is New Event? (Postgres)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1740, 320],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-pg-is-new",
+              "leftValue": "={{ Boolean($json.dedupe_key) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Claim Event ID (Postgres)": {
+      "main": [
+        [
+          {
+            "node": "Is New Event? (Postgres)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

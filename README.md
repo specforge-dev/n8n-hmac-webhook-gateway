@@ -76,10 +76,19 @@ Run the automated workflow verification suite locally:
 node --test
 ```
 
+## Production / Queue Mode Postgres dedupe (`postgres-dedupe/`)
+
+`$getWorkflowStaticData('global')` only saves when an execution finishes, so concurrent webhook bursts (even on a single instance) or multi-worker Queue Mode can let two retries slip through together. If your self-hosted n8n already runs on Postgres, drop in the included atomic replacement with zero extra infra:
+
+- Schema + atomic claim query: [postgres-dedupe/schema.sql](./postgres-dedupe/schema.sql)
+- Importable 2-node replacement (`Claim Event ID (Postgres)` + `Is New Event? (Postgres)`): [postgres-dedupe/n8n-postgres-dedupe-nodes.json](./postgres-dedupe/n8n-postgres-dedupe-nodes.json)
+- Setup guide: [postgres-dedupe/README.md](./postgres-dedupe/README.md)
+
 ## Notes & gotchas
 
 - `$getWorkflowStaticData('global')` persists across active production executions, not manual editor test runs. Test idempotency against the active `/webhook/verified-webhook` URL rather than `/webhook-test/`.
-- For multi-worker Queue Mode deployments, replace static data dedupe with Redis or Postgres so workers share a single atomic seen-event store.
+- For concurrent bursts or multi-worker Queue Mode, use the included [postgres-dedupe/](./postgres-dedupe/) `INSERT ... ON CONFLICT ... RETURNING` drop-in (or Redis `SET NX EX`) so parallel workers share one atomic claim lock.
+- **Meta / Instagram `x-hub-signature-256` gotcha:** Meta and Instagram webhooks use the same `x-hub-signature-256` header format as GitHub, but for the Instagram API with Instagram Login you must sign with the **Instagram product-level App Secret** shown inside that product's settings, not the main App Secret under Basic Settings. Both are 32 hex characters, so grabbing the wrong one silently returns `401` on real events.
 - Link an Error Workflow in n8n Workflow Settings to catch unexpected crashes outside per-node error outputs.
 
 ## Free companion tools
